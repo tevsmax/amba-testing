@@ -1,1 +1,142 @@
-initialFile
+# Deploy AMBA (subscription-scoped variant) to a single target subscription.
+#
+# Template:   Microsoft's AMBA repo, pinned to AMBA_VERSION (repo variable)
+# Parameters: parameters/alzArm4Subs.param.json in this repo
+# Run-time:   subscription ID, alert email recipients and Azure region are
+#             entered when the workflow is run and override the param file.
+#
+# One-time setup:
+#   Secrets:   AZURE_CLIENT_ID, AZURE_TENANT_ID
+#   Variables: AMBA_VERSION (e.g. 2026-10-16)
+
+name: Deploy AMBA
+
+on:
+  workflow_dispatch:
+    inputs:
+      subscription_id:
+        description: "Target subscription ID"
+        required: true
+        type: string
+      action_group_emails:
+        description: "Alert email recipients (comma-separated)"
+        required: true
+        type: string
+      azure_location:
+        description: "Azure region (blank = westus2)"
+        required: false
+        type: string
+        default: "westus2"
+      what_if_only:
+        description: "Preview changes only (no deployment)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write   # required for OIDC login to Azure
+  contents: read
+
+env:
+  TEMPLATE_URI: https://raw.githubusercontent.com/Azure/azure-monitor-baseline-alerts/${{ vars.AMBA_VERSION }}/patterns/alz4Subs/alzArm4Subs.json
+  PARAM_FILE: parameters/alzArm4Subs.param.json
+  DEFAULT_LOCATION: westus2
+  # Inputs passed through env vars (not inlined into scripts) to avoid injection
+  SUBSCRIPTION_ID: ${{ inputs.subscription_id }}
+  EMAILS_RAW: ${{ inputs.action_group_emails }}
+  LOCATION_RAW: ${{ inputs.azure_location }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        run: |
+          # AMBA version must be set as a repo variable
+          if [[ -z "${{ vars.AMBA_VERSION }}" ]]; then
+            echo "::error::Repo variable AMBA_VERSION is not set"
+            exit 1
+          fi
+
+          # Subscription ID must be a GUID
+          if [[ ! "$SUBSCRIPTION_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo "::error::'$SUBSCRIPTION_ID' is not a valid subscription ID"
+            exit 1
+          fi
+
+          # Location: trim, lowercase, remove spaces ("West US 2" -> "westus2"), default if blank
+          LOCATION=$(echo "$LOCATION_RAW" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+          if [[ -z "$LOCATION" ]]; then
+            LOCATION="$DEFAULT_LOCATION"
+          fi
+          if [[ ! "$LOCATION" =~ ^[a-z0-9]+$ ]]; then
+            echo "::error::'$LOCATION_RAW' is not a valid Azure region name"
+            exit 1
+          fi
+          echo "AZ_LOCATION=$LOCATION" >> "$GITHUB_ENV"
+
+          # Split comma-separated emails, trim spaces, drop blanks, build a JSON array
+          EMAILS_JSON=$(jq -cn --arg raw "$EMAILS_RAW" \
+            '$raw | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
+
+          COUNT=$(echo "$EMAILS_JSON" | jq 'length')
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "::error::At least one email address is required"
+            exit 1
+          fi
+
+          BAD=$(echo "$EMAILS_JSON" | jq -r '.[] | select(test("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$") | not)')
+          if [[ -n "$BAD" ]]; then
+            echo "::error::Invalid email address(es): $BAD"
+            exit 1
+          fi
+          echo "EMAILS_JSON=$EMAILS_JSON" >> "$GITHUB_ENV"
+
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Log in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ inputs.subscription_id }}
+
+      - name: Confirm region exists
+        run: |
+          if ! az account list-locations --query "[?name=='$AZ_LOCATION'].name" -o tsv | grep -qx "$AZ_LOCATION"; then
+            echo "::error::Region '$AZ_LOCATION' is not available in this subscription"
+            exit 1
+          fi
+
+      - name: Show what will be deployed
+        run: |
+          echo "AMBA version : ${{ vars.AMBA_VERSION }}"
+          echo "Template     : $TEMPLATE_URI"
+          echo "Parameters   : $PARAM_FILE"
+          echo "Subscription : $SUBSCRIPTION_ID"
+          echo "Region       : $AZ_LOCATION"
+          echo "Email(s)     : $EMAILS_JSON"
+
+      - name: What-if (preview)
+        run: |
+          az deployment sub what-if \
+            --name "amba-${{ github.run_number }}" \
+            --location "$AZ_LOCATION" \
+            --template-uri "$TEMPLATE_URI" \
+            --parameters "$PARAM_FILE" \
+            --parameters topLevelSubscriptionId="$SUBSCRIPTION_ID" \
+            --parameters ALZMonitorActionGroupEmail="$EMAILS_JSON" \
+            --parameters ALZMonitorResourceGroupLocation="$AZ_LOCATION"
+
+      - name: Deploy
+        if: ${{ !inputs.what_if_only }}
+        run: |
+          az deployment sub create \
+            --name "amba-${{ github.run_number }}" \
+            --location "$AZ_LOCATION" \
+            --template-uri "$TEMPLATE_URI" \
+            --parameters "$PARAM_FILE" \
+            --parameters topLevelSubscriptionId="$SUBSCRIPTION_ID" \
+            --parameters ALZMonitorActionGroupEmail="$EMAILS_JSON" \
+            --parameters ALZMonitorResourceGroupLocation="$AZ_LOCATION"
